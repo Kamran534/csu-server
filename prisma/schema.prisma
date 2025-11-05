@@ -1,0 +1,812 @@
+// CSU Central Database Schema - PostgreSQL
+generator client {
+  provider = "prisma-client-js"
+  output = "../node_modules/.prisma/client"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// CSU-SPECIFIC MODELS
+// ============================================
+
+// Registered terminals in this branch
+model Terminal {
+  id              String   @id @default(uuid())
+  terminalCode    String   @unique // e.g., "TERM001", "POS-CHECKOUT-1"
+  terminalName    String   // Friendly name
+  apiKey          String   @unique // Authentication token
+  ipAddress       String?
+  macAddress      String?
+  locationId      String?  // Which store location this terminal belongs to
+  location        Location? @relation(fields: [locationId], references: [id])
+
+  status          TerminalStatus @default(OFFLINE)
+  lastHeartbeat   DateTime?
+  lastSyncAt      DateTime?
+  version         String?  // Software version
+
+  isActive        Boolean  @default(true)
+  registeredAt    DateTime @default(now())
+  registeredBy    String?  // User who registered this terminal
+
+  // Relationships
+  syncLogs        SyncLog[]
+  conflicts       SyncConflict[]
+
+  @@index([locationId])
+  @@index([status])
+}
+
+enum TerminalStatus {
+  ONLINE
+  OFFLINE
+  SYNCING
+  ERROR
+}
+
+// Track all sync operations
+model SyncLog {
+  id              String   @id @default(uuid())
+  terminalId      String
+  terminal        Terminal @relation(fields: [terminalId], references: [id], onDelete: Cascade)
+
+  direction       SyncDirection
+  entityType      String   // CUSTOMER, PRODUCT, SALE_ORDER, etc.
+  entityId        String?  // ID of the entity being synced
+  operation       String   // CREATE, UPDATE, DELETE
+
+  data            String // JSON payload
+  status          SyncStatus @default(PENDING)
+  errorMessage    String?
+
+  attemptCount    Int      @default(0)
+  startedAt       DateTime @default(now())
+  completedAt     DateTime?
+
+  // Metadata
+  sourceTimestamp DateTime? // When the change happened on source
+  priority        Int      @default(5) // 1-10, higher = more urgent
+
+  @@index([terminalId, status])
+  @@index([entityType, entityId])
+  @@index([status, priority])
+}
+
+enum SyncDirection {
+  TERMINAL_TO_CSU   // Terminal pushing data to CSU
+  CSU_TO_TERMINAL   // CSU pushing updates to terminal
+  CSU_TO_CLOUD      // CSU syncing to cloud
+  CLOUD_TO_CSU      // Cloud pushing to CSU
+}
+
+enum SyncStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  CONFLICT
+}
+
+// Track data conflicts between terminals
+model SyncConflict {
+  id              String   @id @default(uuid())
+  terminalId      String
+  terminal        Terminal @relation(fields: [terminalId], references: [id], onDelete: Cascade)
+
+  entityType      String
+  entityId        String
+
+  conflictType    ConflictType
+  localData       String // Data from terminal
+  csuData         String // Current CSU data
+
+  resolution      ConflictResolution @default(PENDING)
+  resolvedBy      String?  // AUTO or user ID
+  resolvedAt      DateTime?
+  resolvedData    String? // Final resolved data
+
+  detectedAt      DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([resolution])
+}
+
+enum ConflictType {
+  CONCURRENT_UPDATE  // Both terminal and CSU modified same record
+  DELETED_UPDATE     // One deleted, other updated
+  DUPLICATE_CREATE   // Same entity created on multiple terminals
+}
+
+enum ConflictResolution {
+  PENDING
+  TERMINAL_WINS     // Use terminal's version
+  CSU_WINS          // Use CSU's version
+  MERGE             // Merge both versions
+  MANUAL            // Requires human intervention
+}
+
+// Branch configuration
+model Branch {
+  id              String   @id @default(uuid())
+  branchCode      String   @unique
+  branchName      String
+
+  // Cloud sync configuration
+  cloudEndpoint   String?
+  cloudApiKey     String?
+  cloudSyncEnabled Boolean @default(false)
+  cloudSyncInterval Int    @default(300) // seconds
+  lastCloudSync   DateTime?
+
+  // Business hours
+  timezone        String   @default("UTC")
+  currency        String   @default("USD")
+  taxRate         Float    @default(0)
+
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+// ============================================
+// AGGREGATED BUSINESS DATA (from terminals)
+// ============================================
+
+model Location {
+  id              String   @id @default(uuid())
+  code            String   @unique
+  name            String
+  type            String   // STORE, WAREHOUSE, etc.
+
+  address         String?
+  city            String?
+  state           String?
+  zipCode         String?
+  country         String   @default("US")
+
+  phone           String?
+  email           String?
+
+  timezone        String   @default("UTC")
+  taxRate         Float    @default(0)
+
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Data lineage
+  sourceTerminalId String?  // Which terminal created this
+  lastSyncedAt    DateTime?
+
+  // Relationships
+  terminals         Terminal[]
+  saleOrders        SaleOrder[]
+  inventoryItems    InventoryItem[]
+  shifts            Shift[]
+  stockAdjustments  StockAdjustment[]
+  stockTransfersFrom StockTransfer[] @relation("FromLocation")
+  stockTransfersTo   StockTransfer[] @relation("ToLocation")
+  serialNumbers     SerialNumber[]
+
+  @@index([code])
+}
+
+model Customer {
+  id              String   @id @default(uuid())
+  code            String   @unique
+  firstName       String
+  lastName        String
+  email           String?
+  phone           String?
+
+  dateOfBirth     DateTime?
+  gender          String?
+
+  type            String   @default("REGULAR") // REGULAR, VIP, WHOLESALE, EMPLOYEE
+  groupId         String?
+  group           CustomerGroup? @relation(fields: [groupId], references: [id])
+
+  loyaltyPoints   Int      @default(0)
+  totalSpent      Float    @default(0)
+  totalOrders     Int      @default(0)
+
+  creditLimit     Float?
+  currentBalance  Float    @default(0)
+
+  allowMarketing  Boolean  @default(false)
+  notes           String?
+
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Data lineage
+  sourceTerminalId String?
+  lastSyncedAt    DateTime?
+  lastModifiedBy  String?
+  version         Int      @default(1) // For conflict detection
+
+  // Relationships
+  addresses       CustomerAddress[]
+  saleOrders      SaleOrder[]
+  returnOrders    ReturnOrder[]
+
+  @@index([code])
+  @@index([email])
+  @@index([phone])
+}
+
+model CustomerGroup {
+  id              String   @id @default(uuid())
+  code            String   @unique
+  name            String
+  description     String?
+
+  discountPercent Float    @default(0)
+
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  customers       Customer[]
+}
+
+model CustomerAddress {
+  id              String   @id @default(uuid())
+  customerId      String
+  customer        Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  type            String   // BILLING, SHIPPING
+  addressLine1    String
+  addressLine2    String?
+  city            String
+  state           String?
+  zipCode         String
+  country         String   @default("US")
+
+  isDefault       Boolean  @default(false)
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([customerId])
+}
+
+model Product {
+  id              String   @id @default(uuid())
+  code            String   @unique
+  name            String
+  description     String?
+
+  categoryId      String?
+  category        Category? @relation(fields: [categoryId], references: [id])
+
+  brandId         String?
+  brand           Brand?   @relation(fields: [brandId], references: [id])
+
+  type            String   @default("SIMPLE") // SIMPLE, VARIABLE, COMBO
+
+  taxCategoryId   String?
+  taxCategory     TaxCategory? @relation(fields: [taxCategoryId], references: [id])
+
+  imageUrl        String?
+
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Data lineage
+  sourceTerminalId String?
+  lastSyncedAt    DateTime?
+  lastModifiedBy  String?
+  version         Int      @default(1)
+
+  // Relationships
+  variants        ProductVariant[]
+
+  @@index([code])
+  @@index([name])
+}
+
+model ProductVariant {
+  id              String   @id @default(uuid())
+  productId       String
+  product         Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  sku             String   @unique
+  name            String?
+
+  // Pricing
+  cost            Float    @default(0)
+  price           Float
+  compareAtPrice  Float?
+
+  // Variant attributes
+  color           String?
+  size            String?
+  material        String?
+
+  barcode         String?  @unique
+  upc             String?
+  ean             String?
+
+  weight          Float?
+  weightUnit      String?  // kg, lb, etc.
+
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Data lineage
+  version         Int      @default(1)
+
+  // Relationships
+  inventoryItems  InventoryItem[]
+  saleOrderLines      SaleOrderLine[]
+  returnOrderLines    ReturnOrderLine[]
+  stockAdjustmentLines StockAdjustmentLine[]
+  stockTransferLines   StockTransferLine[]
+  serialNumbers        SerialNumber[]
+
+  @@index([productId])
+  @@index([sku])
+  @@index([barcode])
+}
+
+model Category {
+  id              String   @id @default(uuid())
+  code            String   @unique
+  name            String
+  description     String?
+
+  parentId        String?
+  parent          Category? @relation("SubCategories", fields: [parentId], references: [id])
+  children        Category[] @relation("SubCategories")
+
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  products        Product[]
+
+  @@index([code])
+}
+
+model Brand {
+  id              String   @id @default(uuid())
+  code            String   @unique
+  name            String
+  description     String?
+  logoUrl         String?
+
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  products        Product[]
+
+  @@index([code])
+}
+
+model InventoryItem {
+  id              String   @id @default(uuid())
+  variantId       String
+  variant         ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  locationId      String
+  location        Location @relation(fields: [locationId], references: [id])
+
+  quantityOnHand  Int      @default(0)
+  quantityReserved Int     @default(0)
+  quantityAvailable Int    @default(0) // onHand - reserved
+
+  reorderPoint    Int?
+  reorderQuantity Int?
+
+  lastCountedAt   DateTime?
+  lastReceivedAt  DateTime?
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Data lineage
+  sourceTerminalId String?
+  lastSyncedAt    DateTime?
+  version         Int      @default(1)
+
+  @@unique([variantId, locationId])
+  @@index([locationId])
+  @@index([variantId])
+}
+
+// Inventory adjustments (aggregate)
+model StockAdjustment {
+  id              String   @id @default(uuid())
+  locationId      String
+  location        Location @relation(fields: [locationId], references: [id])
+  adjustmentType  String   // INCREASE, DECREASE, STOCK_TAKE
+  reason          String?
+  referenceNumber String?
+  notes           String?
+  adjustedBy      String?
+  adjustedAt      DateTime @default(now())
+
+  lineItems       StockAdjustmentLine[]
+
+  createdAt       DateTime @default(now())
+}
+
+model StockAdjustmentLine {
+  id               String   @id @default(uuid())
+  adjustmentId     String
+  adjustment       StockAdjustment @relation(fields: [adjustmentId], references: [id], onDelete: Cascade)
+  variantId        String
+  variant          ProductVariant @relation(fields: [variantId], references: [id])
+  quantityBefore   Int
+  quantityAfter    Int
+  quantityChange   Int
+}
+
+// Inter-location transfer
+model StockTransfer {
+  id              String   @id @default(uuid())
+  fromLocationId  String
+  fromLocation    Location @relation("FromLocation", fields: [fromLocationId], references: [id])
+  toLocationId    String
+  toLocation      Location @relation("ToLocation", fields: [toLocationId], references: [id])
+  transferNumber  String   @unique
+  status          String   @default("DRAFT") // DRAFT, IN_TRANSIT, RECEIVED, CANCELLED
+  transferDate    DateTime @default(now())
+  notes           String?
+  createdBy       String?
+
+  lineItems       StockTransferLine[]
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+model StockTransferLine {
+  id          String   @id @default(uuid())
+  transferId  String
+  transfer    StockTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  variantId   String
+  variant     ProductVariant @relation(fields: [variantId], references: [id])
+  quantity    Int
+  received    Int?
+}
+
+// Serial tracking
+model SerialNumber {
+  id              String   @id @default(uuid())
+  variantId       String
+  variant         ProductVariant @relation(fields: [variantId], references: [id])
+  serialNumber    String   @unique
+  status          String   @default("IN_STOCK") // IN_STOCK, SOLD, RETURNED, DEFECTIVE
+  orderId         String?
+  order           SaleOrder? @relation(fields: [orderId], references: [id])
+  orderLineId     String?
+  orderLine       SaleOrderLine? @relation(fields: [orderLineId], references: [id])
+  locationId      String?
+  location        Location? @relation(fields: [locationId], references: [id])
+  receivedDate    DateTime?
+  soldDate        DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+// Exchanges
+model ExchangeOrder {
+  id               String   @id @default(uuid())
+  exchangeNumber   String   @unique
+  originalOrderId  String
+  originalOrder    SaleOrder @relation("ExchangeOriginal", fields: [originalOrderId], references: [id])
+  newOrderId       String
+  newOrder         SaleOrder @relation("ExchangeNew", fields: [newOrderId], references: [id])
+  priceDifference  Float    @default(0)
+  additionalPayment Float   @default(0)
+  refundAmount     Float    @default(0)
+  processedBy      String?
+  processedAt      DateTime @default(now())
+}
+
+// Parked orders
+model ParkedOrder {
+  id          String   @id @default(uuid())
+  parkNumber  String   @unique
+  orderId     String
+  order       SaleOrder @relation(fields: [orderId], references: [id])
+  customerId  String?
+  parkedBy    String?
+  parkedAt    DateTime @default(now())
+  expiryDate  DateTime?
+  notes       String?
+}
+
+model SaleOrder {
+  id              String   @id @default(uuid())
+  orderNumber     String   @unique
+
+  type            String   @default("SALE") // SALE, RETURN, EXCHANGE
+  status          String   @default("OPEN") // OPEN, COMPLETED, VOIDED, PARKED
+  source          String   @default("POS") // POS, ONLINE, MOBILE
+
+  customerId      String?
+  customer        Customer? @relation(fields: [customerId], references: [id])
+
+  locationId      String
+  location        Location @relation(fields: [locationId], references: [id])
+
+  shiftId         String?
+  shift           Shift?   @relation(fields: [shiftId], references: [id])
+
+  userId          String?  // Cashier/user who created the order
+
+  // Amounts
+  subtotal        Float    @default(0)
+  taxAmount       Float    @default(0)
+  discountAmount  Float    @default(0)
+  total           Float    @default(0)
+
+  discountReason  String?
+  notes           String?
+
+  completedAt     DateTime?
+  voidedAt        DateTime?
+  voidReason      String?
+
+  receiptPrinted  Boolean  @default(false)
+  receiptEmailed  Boolean  @default(false)
+  receiptPrintedAt DateTime?
+  receiptEmailedAt DateTime?
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Data lineage
+  sourceTerminalId String?
+  lastSyncedAt    DateTime?
+  version         Int      @default(1)
+
+  // Relationships
+  lines           SaleOrderLine[]
+  payments        Payment[]
+  discounts       Discount[]
+  returnOrders    ReturnOrder[]
+  parkedOrders    ParkedOrder[]
+  serialNumbers   SerialNumber[]
+  exchangesFrom   ExchangeOrder[] @relation("ExchangeOriginal")
+  exchangesTo     ExchangeOrder[] @relation("ExchangeNew")
+
+  @@index([orderNumber])
+  @@index([customerId])
+  @@index([locationId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model SaleOrderLine {
+  id              String   @id @default(uuid())
+  orderId         String
+  order           SaleOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  variantId       String
+  variant         ProductVariant @relation(fields: [variantId], references: [id])
+
+  quantity        Int
+  unitPrice       Float
+  discountAmount  Float    @default(0)
+  taxAmount       Float    @default(0)
+  lineTotal       Float
+
+  notes           String?
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Serial tracking back-reference
+  serialNumbers   SerialNumber[]
+
+  @@index([orderId])
+  @@index([variantId])
+}
+
+model Payment {
+  id              String   @id @default(uuid())
+  orderId         String
+  order           SaleOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  method          String   // CASH, CARD, BANK_TRANSFER, GIFT_CARD, STORE_CREDIT
+  amount          Float
+
+  reference       String?  // Transaction reference, check number, etc.
+  cardLast4       String?
+  cardBrand       String?
+
+  status          String   @default("COMPLETED") // PENDING, COMPLETED, FAILED, REFUNDED
+
+  processedAt     DateTime @default(now())
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([orderId])
+}
+
+model Discount {
+  id              String   @id @default(uuid())
+  orderId         String
+  order           SaleOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  type            String   // PERCENTAGE, FIXED, COUPON
+  name            String
+  code            String?
+  amount          Float
+
+  createdAt       DateTime @default(now())
+
+  @@index([orderId])
+}
+
+model ReturnOrder {
+  id              String   @id @default(uuid())
+  returnNumber    String   @unique
+
+  originalOrderId String
+  originalOrder   SaleOrder @relation(fields: [originalOrderId], references: [id])
+
+  customerId      String?
+  customer        Customer? @relation(fields: [customerId], references: [id])
+
+  reason          String?
+  notes           String?
+
+  subtotal        Float    @default(0)
+  taxAmount       Float    @default(0)
+  total           Float    @default(0)
+
+  refundMethod    String?  // ORIGINAL_PAYMENT, STORE_CREDIT, CASH
+  refundAmount    Float    @default(0)
+
+  status          String   @default("PENDING") // PENDING, COMPLETED, REJECTED
+
+  processedBy     String?
+  processedAt     DateTime?
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Data lineage
+  sourceTerminalId String?
+  lastSyncedAt    DateTime?
+
+  lines           ReturnOrderLine[]
+
+  @@index([returnNumber])
+  @@index([originalOrderId])
+  @@index([customerId])
+}
+
+model ReturnOrderLine {
+  id              String   @id @default(uuid())
+  returnOrderId   String
+  returnOrder     ReturnOrder @relation(fields: [returnOrderId], references: [id], onDelete: Cascade)
+
+  variantId       String
+  variant         ProductVariant @relation(fields: [variantId], references: [id])
+
+  quantity        Int
+  unitPrice       Float
+  lineTotal       Float
+
+  reason          String?
+
+  createdAt       DateTime @default(now())
+
+  @@index([returnOrderId])
+  @@index([variantId])
+}
+
+model Shift {
+  id              String   @id @default(uuid())
+  shiftNumber     String   @unique
+
+  locationId      String
+  location        Location @relation(fields: [locationId], references: [id])
+
+  userId          String   // Cashier who opened the shift
+
+  registerId      String?
+
+  openingCash     Float    @default(0)
+  closingCash     Float?
+
+  expectedCash    Float?
+  cashDifference  Float?
+
+  openedAt        DateTime @default(now())
+  closedAt        DateTime?
+
+  status          String   @default("OPEN") // OPEN, CLOSED
+
+  notes           String?
+
+  // Data lineage
+  sourceTerminalId String?
+  lastSyncedAt    DateTime?
+
+  saleOrders      SaleOrder[]
+
+  @@index([shiftNumber])
+  @@index([locationId])
+  @@index([status])
+}
+
+model TaxCategory {
+  id              String   @id @default(uuid())
+  code            String   @unique
+  name            String
+  description     String?
+
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  products        Product[]
+  rates           TaxRate[]
+
+  @@index([code])
+}
+
+model TaxRate {
+  id              String   @id @default(uuid())
+  taxCategoryId   String
+  taxCategory     TaxCategory @relation(fields: [taxCategoryId], references: [id], onDelete: Cascade)
+
+  name            String
+  rate            Float
+
+  country         String?
+  state           String?
+
+  isActive        Boolean  @default(true)
+  effectiveFrom   DateTime @default(now())
+  effectiveTo     DateTime?
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([taxCategoryId])
+}
+
+// ============================================
+// AUDIT & LOGS
+// ============================================
+
+model AuditLog {
+  id              String   @id @default(uuid())
+
+  entityType      String
+  entityId        String
+  action          String   // CREATE, UPDATE, DELETE, LOGIN, etc.
+
+  userId          String?
+  username        String?
+
+  terminalId      String?
+
+  changes         String? // JSON of what changed
+
+  ipAddress       String?
+  userAgent       String?
+
+  timestamp       DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([userId])
+  @@index([timestamp])
+}

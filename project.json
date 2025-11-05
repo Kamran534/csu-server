@@ -1,0 +1,41 @@
+{
+  "name": "csu-server",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "apps/csu-server/src",
+  "projectType": "application",
+  "tags": ["type:backend"],
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "options": {
+        "cwd": "apps/csu-server",
+        "command": "npx tsc -p tsconfig.json"
+      }
+    },
+    "serve": {
+      "executor": "nx:run-commands",
+      "options": {
+        "cwd": "apps/csu-server",
+        "command": "node dist/server.js"
+      }
+    },
+    "dev": {
+      "executor": "nx:run-commands",
+      "options": {
+        "cwd": "apps/csu-server",
+        "command": "npx tsx watch src/server.ts"
+      }
+    },
+    "lint": {
+      "command": "eslint apps/csu-server/**/*.ts"
+    },
+    "typecheck": {
+      "executor": "@nx/js:tsc",
+      "options": {
+        "tsConfig": "apps/csu-server/tsconfig.json"
+      }
+    }
+  }
+}
+
+
